@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import Stripe from "stripe";
 import { stripe, getPlanFromPriceId } from "@/lib/stripe";
 import { db } from "@/server/db";
-import { subscription, webhookEvent } from "@/server/db/schema";
+import { payment, subscription, webhookEvent } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 
 export const runtime = "nodejs"; // Need Node.js runtime for Stripe signature verification
@@ -85,6 +85,10 @@ export async function POST(req: NextRequest) {
 
       case "invoice.payment_failed":
         await handleInvoicePaymentFailed(event.data.object as Stripe.Invoice);
+        break;
+
+      case "invoice.paid":
+        await handleInvoicePaid(event.data.object as Stripe.Invoice);
         break;
 
       default:
@@ -263,6 +267,50 @@ async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
   console.log(`[Webhook] Payment failed: user=${existingSub.userId}, status=past_due`);
 }
 
+/**
+ * invoice.paid — Renewal succeeded
+ */
+async function handleInvoicePaid(invoice: Stripe.Invoice) {
+  const customerId = invoice.customer as string;
+  const subscriptionId = getInvoiceSubscriptionId(invoice);
+
+  if (!subscriptionId) {
+    console.log(`[Webhook] invoice.paid without subscription: ${invoice.id}`);
+    return;
+  }
+
+  const [existingSub] = await db
+    .select()
+    .from(subscription)
+    .where(eq(subscription.stripeCustomerId, customerId))
+    .limit(1);
+
+  if (!existingSub) {
+    console.error("[Webhook] invoice.paid: cannot find subscription");
+    return;
+  }
+
+  const stripeSubscription = await stripe.subscriptions.retrieve(subscriptionId);
+  await updateSubscriptionRecord(existingSub.userId, stripeSubscription);
+
+  if (invoice.amount_paid > 0) {
+    await db
+      .insert(payment)
+      .values({
+        userId: existingSub.userId,
+        subscriptionId: existingSub.id,
+        stripePaymentIntentId: getInvoicePaymentIntentId(invoice),
+        amount: invoice.amount_paid,
+        currency: invoice.currency ?? "usd",
+        status: "succeeded",
+        description: `Stripe invoice paid: ${invoice.id}`,
+      })
+      .onConflictDoNothing();
+  }
+
+  console.log(`[Webhook] Renewal recorded: user=${existingSub.userId}, invoice=${invoice.id}`);
+}
+
 // ============================================
 // Helpers
 // ============================================
@@ -309,6 +357,24 @@ async function updateSubscriptionRecord(
     .where(eq(subscription.userId, userId));
 
   console.log(`[Webhook] Subscription updated: user=${userId}, tier=${tier}, status=${status}, interval=${billingInterval}`);
+}
+
+function getInvoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+  const subscriptionValue = (invoice as Stripe.Invoice & {
+    subscription?: string | Stripe.Subscription | null;
+  }).subscription;
+
+  if (typeof subscriptionValue === "string") return subscriptionValue;
+  return subscriptionValue?.id ?? null;
+}
+
+function getInvoicePaymentIntentId(invoice: Stripe.Invoice): string | null {
+  const paymentIntentValue = (invoice as Stripe.Invoice & {
+    payment_intent?: string | Stripe.PaymentIntent | null;
+  }).payment_intent;
+
+  if (typeof paymentIntentValue === "string") return paymentIntentValue;
+  return paymentIntentValue?.id ?? null;
 }
 
 
